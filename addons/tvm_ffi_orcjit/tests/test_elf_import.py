@@ -28,6 +28,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from tvm_ffi_orcjit._elf_memory import BranchIslands, ExecutableMemory, branch_word
 from tvm_ffi_orcjit.elf_import import SharedFunction, _Body, _pack, load_shared_functions
 
 _RET = 0xD65F03C0
@@ -68,6 +69,17 @@ def test_pack_relinks_split_extent_and_preserves_indirect_call() -> None:
     image = _pack([head, tail], native_calls=True)
     assert struct.unpack_from("<I", image) == (0x14000005,)
     assert struct.unpack_from("<II", image, tail.offset) == (0xD63F0000, _RET)
+
+
+def test_pack_records_native_conditional_and_fallthrough() -> None:
+    """Use a local island for CBZ and preserve the adjacent native continuation."""
+    head = _Body(
+        "head", 0x1000, struct.pack("<II", 0xB4000800, 0x91000400), executable=((0x1000, 0x1200),)
+    )
+    edges = []
+    image = _pack([head], edge_fixups=edges)
+    assert struct.unpack_from("<I", image, 0) == (0xB4000080,)
+    assert edges == [(16, 0x1100), (8, 0x1008)]
 
 
 def _link_dso(path: Path, source: str) -> None:
@@ -263,3 +275,98 @@ def test_native_calls_unwind_and_redirect_plt(tmp_path: Path) -> None:
         assert caller.invoke() == 73
     assert caller.bound_bridge() == native
     assert caller.invoke() == 73
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or platform.machine() != "aarch64", reason="Requires Linux AArch64"
+)
+def test_profile_edges_and_direct_entry_redirection(tmp_path: Path) -> None:
+    """Run native continuations and prove an intra-DSO caller runs the copy."""
+    pytest.importorskip("elftools")
+    library = tmp_path / "libedges.so"
+    _link_dso(
+        library,
+        """
+        .text
+        .global fragment
+        .type fragment, %function
+        fragment:
+          .cfi_startproc
+          .cfi_personality 0x1b, personality
+          cbz x0, .Lzero
+          add x0, x0, #1
+          .cfi_endproc
+        .size fragment, .-fragment
+          add x0, x0, #5
+          ret
+        .Lzero:
+          mov x0, #31
+          ret
+        personality:
+          mov w0, #8
+          ret
+        .type probe, %function
+        probe:
+          .cfi_startproc
+          stp x29, x30, [sp, #-16]!
+          .cfi_def_cfa_offset 16
+          .cfi_offset 29, -16
+          .cfi_offset 30, -8
+          bl capture_lr
+          ldp x29, x30, [sp], #16
+          .cfi_def_cfa_offset 0
+          .cfi_restore 29
+          .cfi_restore 30
+          ret
+          .cfi_endproc
+        .size probe, .-probe
+        capture_lr:
+          mov x0, x30
+          ret
+        .global call_direct
+        .type call_direct, %function
+        call_direct:
+          b probe
+        .size call_direct, .-call_direct
+        .section .note.GNU-stack,"",@progbits
+    """,
+    )
+    native = ctypes.CDLL(str(library))
+    native.call_direct.restype = ctypes.c_uint64
+    original_pc = native.call_direct()
+    pack = load_shared_functions(
+        [SharedFunction(library, "fragment"), SharedFunction(library, "probe")],
+        native_edges=True,
+        unwind=True,
+    )
+    fragment = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int)(pack.addresses[0])
+    assert fragment(0) == 31
+    assert fragment(3) == 9
+    with pack.redirect_entries([1]) as count:
+        assert count == 1
+        assert native.call_direct() == pack.addresses[1] + 8
+    assert native.call_direct() == original_pc
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or platform.machine() != "aarch64", reason="Requires Linux AArch64"
+)
+def test_far_branches_preserve_registers() -> None:
+    """Execute a branch chain across a distance larger than the AArch64 B range."""
+    anchor = ctypes.cast(ctypes.CDLL(None).malloc, ctypes.c_void_p).value
+    target = ExecutableMemory(4096, anchor - (1 << 29), anchor - (1 << 28), anchor)
+    origin = ExecutableMemory(4096, anchor - (1 << 30), anchor - (1 << 29) - (1 << 28), anchor)
+    islands = BranchIslands()
+    try:
+        head = islands.target(origin.address, target.address)
+        ctypes.memmove(origin.address, struct.pack("<I", branch_word(origin.address, head)), 4)
+        ctypes.memmove(target.address, struct.pack("<II", 0x91001C00, _RET), 8)  # add x0, x0, #7
+        target.seal()
+        islands.seal()
+        origin.seal()
+        entry = ctypes.CFUNCTYPE(ctypes.c_uint64, ctypes.c_uint64)(origin.address)
+        assert entry(55) == 62
+    finally:
+        islands.close()
+        origin.close()
+        target.close()

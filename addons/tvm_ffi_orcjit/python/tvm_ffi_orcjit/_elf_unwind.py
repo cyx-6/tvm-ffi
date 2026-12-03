@@ -111,7 +111,7 @@ def _cie(data: bytes, offset: int, base: int, segments: _Segments) -> tuple[byte
     finish = offset + 4 + length
     nul = data.index(0, start + 1, finish)
     augmentation = data[start + 1 : nul]
-    if augmentation not in (b"zR", b"zPLR"):
+    if augmentation not in (b"zR", b"zPR", b"zPLR"):
         raise ValueError(f"Unsupported ELF CIE augmentation {augmentation!r}")
     _, cursor = _uleb(data, nul + 1)  # Preserve exact code alignment encoding.
     _, cursor = _uleb(data, cursor)  # Likewise for the signed data alignment.
@@ -120,11 +120,14 @@ def _cie(data: bytes, offset: int, base: int, segments: _Segments) -> tuple[byte
     aug_end = cursor + aug_len
     lsda_encoding = None
     payload = b"\0"  # Re-encode R as an absolute address.
-    if augmentation == b"zPLR":
+    if augmentation in (b"zPR", b"zPLR"):
         personality, cursor = _pointer(data, cursor + 1, data[cursor], base, segments)
-        lsda_encoding = data[cursor]
-        cursor += 1
-        payload = struct.pack("<BQBB", 0, personality, 0, 0)  # Absolute P, L, and R.
+        payload = struct.pack("<BQ", 0, personality)
+        if augmentation == b"zPLR":
+            lsda_encoding = data[cursor]
+            cursor += 1
+            payload += b"\0"  # Absolute L.
+        payload += b"\0"  # Absolute R.
     if cursor + 1 != aug_end or data[cursor] != 0x1B:
         raise ValueError("Expected PC-relative sdata4 ELF FDE initial locations")
     translated = prefix + bytes([len(payload)]) + payload + data[aug_end:finish]

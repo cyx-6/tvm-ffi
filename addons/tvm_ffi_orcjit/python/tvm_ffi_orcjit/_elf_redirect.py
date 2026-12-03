@@ -20,10 +20,13 @@ from __future__ import annotations
 
 import ctypes
 import os
+import struct
 import threading
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+from ._elf_memory import flush_code, mappings, protect
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -114,3 +117,55 @@ def redirect_slots(slots: list[int], native: int, copied: int) -> Iterator[int]:
             for address, cell, protection in reversed(patched):
                 with _writable(address & -_PAGE, protection):
                     cell.value = native
+
+
+def _entry_word(original: bytes) -> int:
+    word = struct.unpack("<I", original)[0]
+    if word & 0xFFFFFF1F == 0xD503241F or word in (0xD503233F, 0xD503237F):
+        raise ValueError("Entry redirection requires a non-BTI and non-PAC landing instruction")
+    return word
+
+
+@contextmanager
+def _write_text(page: int) -> Iterator[None]:
+    protect(page, _PAGE, 3)
+    try:
+        yield
+    finally:
+        protect(page, _PAGE, 5)
+        flush_code(page, _PAGE)
+
+
+@contextmanager
+def redirect_code(patches: list[tuple[int, bytes, int]]) -> Iterator[int]:
+    """Temporarily replace one instruction at each known entry."""
+    pages: dict[int, list[tuple[int, int, int]]] = {}
+    seen = set()
+    applied = []
+    with _lock:
+        live = mappings()
+        for address, original, replacement in patches:
+            if (
+                address % 4
+                or address in seen
+                or not any(lo <= address <= hi - 4 and flags == "r-xp" for lo, hi, flags in live)
+            ):
+                raise ValueError("Expected distinct aligned entries in private RX mappings")
+            seen.add(address)
+            original_word = _entry_word(original)
+            if ctypes.c_uint32.from_address(address).value != original_word:
+                raise ValueError(f"Entry bytes have changed at {address:#x}")
+            pages.setdefault(address & -_PAGE, []).append((address, original_word, replacement))
+
+        try:
+            for page, edits in pages.items():
+                with _write_text(page):
+                    applied.append((page, edits))
+                    for address, _, replacement in edits:
+                        ctypes.c_uint32.from_address(address).value = replacement
+            yield len(seen)
+        finally:
+            for page, edits in reversed(applied):
+                with _write_text(page):
+                    for address, original_word, _ in edits:
+                        ctypes.c_uint32.from_address(address).value = original_word

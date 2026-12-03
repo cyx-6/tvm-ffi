@@ -34,7 +34,8 @@ from typing import TYPE_CHECKING
 
 from tvm_ffi.libinfo import find_dlpack_include_path, find_include_path
 
-from ._elf_redirect import find_slots, redirect_slots
+from ._elf_memory import BranchIslands, ExecutableMemory, branch_word
+from ._elf_redirect import find_slots, redirect_code, redirect_slots
 from ._elf_unwind import RegisteredFrames, _Frame, read_frames, register_frames
 from .session import ExecutionSession
 
@@ -73,18 +74,22 @@ class PackedFunctions:
 
     def __init__(
         self,
-        module: Module,
+        module: Module | ExecutableMemory,
         libraries: tuple[ctypes.CDLL, ...],
         addresses: tuple[int, ...],
         originals: tuple[int, ...],
         symbols: tuple[str, ...],
         frames: RegisteredFrames | None,
+        code: tuple[bytes, ...],
+        islands: BranchIslands | None,
     ) -> None:
         self._module = module
         self._libraries = libraries
         self._originals = originals
         self._symbols = symbols
         self._frames = frames
+        self._code = code
+        self._islands = islands
         self.addresses = addresses
 
     def __del__(self) -> None:
@@ -111,6 +116,27 @@ class PackedFunctions:
         with redirect_slots(slots, self._originals[index], self.addresses[index]) as patched:
             yield patched
 
+    @contextmanager
+    def redirect_entries(self, indices: Sequence[int]) -> Iterator[int]:
+        """Redirect original entries with one AArch64 B each.
+
+        Activate and restore at a quiescent point while no thread is executing
+        the affected text pages. Finish all calls before leaving the scope.
+        Only trusted ABI entry points or verified profile entries should be selected.
+        """
+        islands = BranchIslands()
+        try:
+            patches = []
+            for index in indices:
+                origin = self._originals[index]
+                target = islands.target(origin, self.addresses[index])
+                patches.append((origin, self._code[index][:4], branch_word(origin, target)))
+            islands.seal()
+            with redirect_code(patches) as patched:
+                yield patched
+        finally:
+            islands.close()
+
 
 class _LinkMap(ctypes.Structure):
     # Public initial fields of glibc's struct link_map.
@@ -124,6 +150,7 @@ class _Body:
     code: bytes
     offset: int = 0
     literal_offset: int = 0
+    short_islands: int = 0
     executable: tuple[tuple[int, int], ...] = ()
     frame: _Frame | None = None
 
@@ -192,7 +219,10 @@ def _has_embedded_data(mappings: list[tuple[int, str]], address: int, size: int)
 
 
 def _extract(
-    path: Path, specs: list[tuple[int, SharedFunction]], unwind: bool = False
+    path: Path,
+    specs: list[tuple[int, SharedFunction]],
+    unwind: bool = False,
+    native_edges: bool = False,
 ) -> tuple[ctypes.CDLL, dict[int, _Body]]:
     if ELFFile is None:
         raise ImportError(
@@ -253,7 +283,7 @@ def _extract(
             stream.seek(segment["p_offset"] + address - segment["p_vaddr"])
             code = stream.read(size)
             last = struct.unpack_from("<I", code, size - 4)[0]
-            if last != 0xD65F03C0 and last & 0xFC000000 != 0x14000000:
+            if not native_edges and not _terminal(last, False):
                 raise ValueError(f"Cannot prove that {spec.symbol} ends without fallthrough")
             contents[index] = (spec.symbol, address, code)
 
@@ -308,11 +338,21 @@ def _align(value: int, alignment: int) -> int:
     return (value + alignment - 1) & -alignment
 
 
-def _reserve_offsets(bodies: list[_Body], native_calls: bool) -> int:
+def _terminal(word: int, native_edges: bool) -> bool:
+    if word == 0xD65F03C0 or word & 0xFC000000 == 0x14000000:
+        return True
+    return native_edges and (
+        word & 0xFFFFFC1F in (0xD61F0000, 0xD65F0000) or word & 0xFFE0001F == 0xD4200000
+    )
+
+
+def _reserve_offsets(bodies: list[_Body], native_calls: bool, native_edges: bool = False) -> int:
     end = 0
     for body in bodies:
         body.offset = _align(end, 16)
-        body.literal_offset = _align(body.offset + len(body.code), 8)
+        last = struct.unpack_from("<I", body.code, len(body.code) - 4)[0]
+        implicit = native_edges and not _terminal(last, True)
+        body.literal_offset = _align(body.offset + len(body.code) + 4 * implicit, 8)
         literals = sum(
             _address_instruction(word) for (word,) in struct.iter_unpack("<I", body.code)
         )
@@ -320,6 +360,14 @@ def _reserve_offsets(bodies: list[_Body], native_calls: bool) -> int:
         if native_calls:
             end += 16 * sum(
                 word & 0xFC000000 == 0x94000000 for (word,) in struct.iter_unpack("<I", body.code)
+            )
+        body.short_islands = end
+        if native_edges:
+            end += 4 * sum(
+                enc is not None and enc[0] < 26
+                for enc in (
+                    _branch_encoding(word) for (word,) in struct.iter_unpack("<I", body.code)
+                )
             )
     if end > _REGION:
         raise ValueError(
@@ -329,13 +377,19 @@ def _reserve_offsets(bodies: list[_Body], native_calls: bool) -> int:
 
 
 def _branch_destination(
-    body: _Body, native: list[_Body], starts: list[int], target: int, word: int, pc: int
+    body: _Body,
+    native: list[_Body],
+    starts: list[int],
+    target: int,
+    word: int,
+    pc: int,
+    native_edges: bool = False,
 ) -> int | None:
     index = bisect.bisect_right(starts, target) - 1
     if index < 0 or target >= starts[index] + len(native[index].code):
         return None
     target_body = native[index]
-    if target != target_body.address and word & 0xFC000000 == 0x94000000:
+    if not native_edges and target != target_body.address and word & 0xFC000000 == 0x94000000:
         raise ValueError(f"{body.symbol}+{pc - body.address:#x} calls a copied extent's interior")
     return target_body.offset + target - target_body.address
 
@@ -345,15 +399,71 @@ def _write_call_veneer(image: bytearray, offset: int, target: int) -> None:
     struct.pack_into("<IIQ", image, offset, 0x58000050, 0xD61F0200, target)
 
 
-def _unsupported_indirect(word: int, native_calls: bool) -> bool:
+def _unsupported_indirect(word: int, native_calls: bool, native_edges: bool = False) -> bool:
     if word & 0xFE000000 != 0xD6000000 or word == 0xD65F03C0:
         return False
     # BLR already has a process address through the original data or GOT.
+    if native_edges and word & 0xFFFFFC1F in (0xD61F0000, 0xD65F0000):
+        return False
     return not (native_calls and word & 0xFFFFFC1F == 0xD63F0000)
 
 
-def _pack(bodies: list[_Body], native_calls: bool = False) -> bytes:
-    image = bytearray(_reserve_offsets(bodies, native_calls))
+def _jump(
+    offset: int,
+    destination: int | None,
+    native: int,
+    fixups: list[tuple[int, int]],
+) -> int:
+    if destination is None:
+        fixups.append((offset, native))
+        return 0x14000000
+    return _relative(0x14000000, destination - offset, 26, 0)
+
+
+def _encode_branch(
+    body: _Body,
+    image: bytearray,
+    word: int,
+    encoding: tuple[int, int],
+    new_pc: int,
+    destination: int | None,
+    target: int,
+    island_offsets: tuple[int, int],
+    native_calls: bool,
+    edge_fixups: list[tuple[int, int]] | None,
+) -> tuple[int, int, int]:
+    bits, shift = encoding
+    veneers, short_island = island_offsets
+    if destination is None:
+        executable = any(lo <= target < hi for lo, hi in body.executable)
+        if native_calls and executable and word & 0xFC000000 == 0x94000000:
+            destination = veneers
+            _write_call_veneer(image, destination, target)
+            veneers += 16
+        elif edge_fixups is None or not executable:
+            raise ValueError(f"{body.symbol}+{new_pc - body.offset:#x} branches outside the pack")
+    if destination is not None and -(1 << (bits + 1)) <= destination - new_pc < 1 << (bits + 1):
+        return _relative(word, destination - new_pc, bits, shift), veneers, short_island
+    if edge_fixups is None:
+        raise ValueError(f"AArch64 {bits}-bit relative reference is out of range")
+    if bits == 26:
+        return _jump(new_pc, destination, target, edge_fixups), veneers, short_island
+    fixed = _relative(word, short_island - new_pc, bits, shift)
+    island = _jump(short_island, destination, target, edge_fixups)
+    struct.pack_into("<I", image, short_island, island)
+    return fixed, veneers, short_island + 4
+
+
+def _pack(
+    bodies: list[_Body],
+    native_calls: bool = False,
+    *,
+    edge_fixups: list[tuple[int, int]] | None = None,
+) -> bytes:
+    native_edges = edge_fixups is not None
+    native_calls = native_calls or native_edges
+    fixups = edge_fixups if edge_fixups is not None else []
+    image = bytearray(_reserve_offsets(bodies, native_calls, native_edges))
     native = sorted(bodies, key=lambda body: body.address)
     starts = [body.address for body in native]
     if any(
@@ -362,6 +472,7 @@ def _pack(bodies: list[_Body], native_calls: bool = False) -> bytes:
         raise ValueError("Selected function ranges overlap")
     for body in bodies:
         literals = body.literal_offset
+        short_island = body.short_islands
         veneers = literals + 8 * sum(
             _address_instruction(word) for (word,) in struct.iter_unpack("<I", body.code)
         )
@@ -383,28 +494,60 @@ def _pack(bodies: list[_Body], native_calls: bool = False) -> bytes:
             elif encoding := _branch_encoding(word):
                 bits, shift = encoding
                 target = pc + 4 * _signed((word >> shift) & ((1 << bits) - 1), bits)
-                destination = _branch_destination(body, native, starts, target, word, pc)
-                if destination is None:
-                    if not (
-                        native_calls
-                        and word & 0xFC000000 == 0x94000000
-                        and any(lo <= target < hi for lo, hi in body.executable)
-                    ):
-                        raise ValueError(
-                            f"{body.symbol}+{pc - body.address:#x} branches outside the pack"
-                        )
-                    destination = veneers
-                    _write_call_veneer(image, destination, target)
-                    veneers += 16
-                fixed = _relative(word, destination - new_pc, bits, shift)
+                destination = _branch_destination(
+                    body, native, starts, target, word, pc, native_edges
+                )
+                fixed, veneers, short_island = _encode_branch(
+                    body,
+                    image,
+                    word,
+                    encoding,
+                    new_pc,
+                    destination,
+                    target,
+                    (veneers, short_island),
+                    native_calls,
+                    edge_fixups,
+                )
             elif word & 0x3B000000 == 0x18000000:
                 raise ValueError(f"Original literal load in {body.symbol} is unsupported")
-            elif _unsupported_indirect(word, native_calls):
+            elif _unsupported_indirect(word, native_calls, native_edges):
                 raise ValueError(
                     f"Indirect branch or nonstandard return in {body.symbol} is unsupported"
                 )
             struct.pack_into("<I", image, new_pc, fixed)
+        if native_edges and not _terminal(word, True):
+            target = body.address + len(body.code)
+            destination = _branch_destination(body, native, starts, target, 0, pc, True)
+            if destination is None and not any(lo <= target < hi for lo, hi in body.executable):
+                raise ValueError(f"{body.symbol} falls through outside its executable segment")
+            offset = body.offset + len(body.code)
+            struct.pack_into("<I", image, offset, _jump(offset, destination, target, fixups))
     return bytes(image)
+
+
+def _load_native_image(
+    bodies: list[_Body],
+    image: bytes,
+    fixups: list[tuple[int, int]],
+) -> tuple[ExecutableMemory, BranchIslands, tuple[int, ...]]:
+    source = sorted(body.address for body in bodies)[len(bodies) // 2]
+    reach = 1 << 27
+    region = ExecutableMemory(_REGION, source - reach, source + reach, source, _REGION)
+    islands = BranchIslands()
+    try:
+        code = bytearray(image)
+        for offset, target in fixups:
+            pc = region.address + offset
+            struct.pack_into("<I", code, offset, branch_word(pc, islands.target(pc, target)))
+        ctypes.memmove(region.address, bytes(code), len(code))
+        islands.seal()
+        region.seal()
+    except BaseException:
+        islands.close()
+        region.close()
+        raise
+    return region, islands, tuple(region.address + body.offset for body in bodies)
 
 
 def _build(image: bytes, bodies: list[_Body], compiler: list[str], work: Path) -> tuple[Path, Path]:
@@ -468,14 +611,15 @@ def load_shared_functions(
     cxx: str | None = None,
     native_calls: bool = False,
     unwind: bool = False,
+    native_edges: bool = False,
 ) -> PackedFunctions:
     """Load a vetted set of AArch64 functions from linked DSOs.
 
     Set native_calls=True for direct BL instructions targeting the original DSO
-    and ordinary indirect calls to native code. Set unwind=True for standard
-    ELF FDEs. Indirect jumps, out-of-pack jumps, and inline literal pools are
-    rejected. Use the correct native ABI and retain the returned object while
-    any caller can use the copy.
+    and ordinary indirect calls to native code. Set unwind=True for supported
+    ELF FDEs. With native_edges=True, use an aligned executable mapping and
+    direct branch islands for original continuation addresses. Use the correct
+    native ABI and retain the returned object while any caller can use the copy.
     """
     if sys.platform != "linux" or platform.machine() != "aarch64":
         raise NotImplementedError("Linked ELF import currently requires Linux AArch64")
@@ -491,16 +635,22 @@ def load_shared_functions(
     for index, spec in enumerate(functions):
         selected.setdefault(Path(spec.library).resolve(strict=True), []).append((index, spec))
     for path, specs in selected.items():
-        dso, bodies = _extract(path, specs, unwind)
+        dso, bodies = _extract(path, specs, unwind, native_edges)
         libraries.append(dso)
         by_index.update(bodies)
     ordered = [by_index[index] for index in range(len(functions))]
-    image = _pack(ordered, native_calls)
-    session = ExecutionSession(slab_size=8 * 1024 * 1024)
-    with tempfile.TemporaryDirectory(prefix="tvm-ffi-elf-pack-") as directory:
-        objects = _build(image, ordered, command, Path(directory))
-        module = session.load_module(objects, name="elf_function_pack", cxx=compiler)
-        addresses = tuple(module.copy_address(index) for index in range(len(ordered)))
+    edge_fixups: list[tuple[int, int]] | None = [] if native_edges else None
+    image = _pack(ordered, native_calls, edge_fixups=edge_fixups)
+    islands = None
+    module: Module | ExecutableMemory
+    if edge_fixups is not None:
+        module, islands, addresses = _load_native_image(ordered, image, edge_fixups)
+    else:
+        session = ExecutionSession(slab_size=8 * 1024 * 1024)
+        with tempfile.TemporaryDirectory(prefix="tvm-ffi-elf-pack-") as directory:
+            objects = _build(image, ordered, command, Path(directory))
+            module = session.load_module(objects, name="elf_function_pack", cxx=compiler)
+            addresses = tuple(module.copy_address(index) for index in range(len(ordered)))
     base = addresses[0]
     if base // _REGION != (base + len(image) - 1) // _REGION or any(
         addr != base + body.offset for addr, body in zip(addresses, ordered)
@@ -518,4 +668,6 @@ def load_shared_functions(
         tuple(body.address for body in ordered),
         tuple(body.symbol for body in ordered),
         frame_registration,
+        tuple(body.code for body in ordered),
+        islands,
     )

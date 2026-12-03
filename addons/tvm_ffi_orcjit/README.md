@@ -179,16 +179,26 @@ Use `native_calls=True` to route direct AArch64 calls back to their original
 executable segment through local veneers and preserve ordinary indirect calls.
 Use `unwind=True` to register supported
 ELF unwind frames at the relocated addresses. The draft accepts ordinary
-`zR` and `zPLR` frame encodings and C++ landing pads within the copied body.
+`zR`, `zPR`, and `zPLR` frame encodings and C++ landing pads within the copied body.
 
 `with pack.redirect_plt("/absolute/path/caller.so", index=0):` redirects resolved
 PLT/GOT slots in that caller to the copy for the duration of the scope. Activate
 and restore the slots while calls are quiescent. Calls bound directly in the
 caller's text retain their original destination.
 
+For linked profile fragments, `native_edges=True` maintains native fall-through
+and conditional exits in an aligned executable mapping. Far exits can use
+chains of direct AArch64 branches that preserve registers. Copied instruction
+bodies remain in one 2 MiB region. Branch island pages have their own mappings.
+
+`with pack.redirect_entries([0]):` also redirects existing direct callers at
+the original entry. It installs and restores one instruction per selected
+entry. Use only verified entry points and activate and restore while every
+thread that can execute the affected text pages is quiescent.
+
 Stripped DSOs can be selected by a GNU build ID and exact ELF function extent
-(`vaddr` and `size`) with `unwind=True`. The draft rejects out-of-pack jumps,
-indirect jumps, and inline literal pools.
+(`vaddr` and `size`) with `unwind=True`. Inline literal pools and authenticated
+indirect branches require additional relocation support.
 
 ### Isolated Sessions
 
