@@ -119,11 +119,17 @@ def redirect_slots(slots: list[int], native: int, copied: int) -> Iterator[int]:
                     cell.value = native
 
 
-def _entry_word(original: bytes) -> int:
-    word = struct.unpack("<I", original)[0]
-    if word & 0xFFFFFF1F == 0xD503241F or word in (0xD503233F, 0xD503237F):
-        raise ValueError("Entry redirection requires a non-BTI and non-PAC landing instruction")
-    return word
+def entry_offset(code: bytes) -> int:
+    """Find the patch position while preserving BTI and PAC landing instructions."""
+    offset = 0
+    while offset + 4 <= len(code):
+        word = struct.unpack_from("<I", code, offset)[0]
+        if word & 0xFFFFFF1F != 0xD503241F and word not in (0xD503233F, 0xD503237F):
+            return offset
+        # The original landing instruction has already executed when entering
+        # the copy. Skipping the same prefix there avoids signing LR twice.
+        offset += 4
+    raise ValueError("No instruction follows the protected entry prefix")
 
 
 @contextmanager
@@ -152,7 +158,7 @@ def redirect_code(patches: list[tuple[int, bytes, int]]) -> Iterator[int]:
             ):
                 raise ValueError("Expected distinct aligned entries in private RX mappings")
             seen.add(address)
-            original_word = _entry_word(original)
+            original_word = struct.unpack("<I", original)[0]
             if ctypes.c_uint32.from_address(address).value != original_word:
                 raise ValueError(f"Entry bytes have changed at {address:#x}")
             pages.setdefault(address & -_PAGE, []).append((address, original_word, replacement))

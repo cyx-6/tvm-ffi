@@ -29,6 +29,7 @@ from pathlib import Path
 
 import pytest
 from tvm_ffi_orcjit._elf_memory import BranchIslands, ExecutableMemory, branch_word
+from tvm_ffi_orcjit._elf_redirect import entry_offset
 from tvm_ffi_orcjit._elf_unwind import _pointer, _verify_lsda
 from tvm_ffi_orcjit.elf_import import SharedFunction, _Body, _pack, load_shared_functions
 
@@ -96,6 +97,14 @@ def test_explicit_landing_pad_keeps_native_target() -> None:
     table = ctypes.create_string_buffer(lsda)
     start = ctypes.addressof(table)
     _verify_lsda(start, 8, ((start, start + len(lsda)),), ((0x5000, 0x5100),))
+
+
+def test_patch_offset_preserves_landing_prefix() -> None:
+    """Leave both BTI and pointer-authentication instructions at the original entry."""
+    prefix = struct.pack("<II", 0xD503245F, 0xD503233F)
+    assert entry_offset(prefix + struct.pack("<I", _RET)) == 8
+    with pytest.raises(ValueError, match="No instruction follows"):
+        entry_offset(prefix)
 
 
 def _link_dso(path: Path, source: str) -> None:
@@ -324,6 +333,8 @@ def test_profile_edges_and_direct_entry_redirection(tmp_path: Path) -> None:
         .type probe, %function
         probe:
           .cfi_startproc
+          .inst 0xd503233f
+          .cfi_negate_ra_state
           stp x29, x30, [sp, #-16]!
           .cfi_def_cfa_offset 16
           .cfi_offset 29, -16
@@ -333,6 +344,8 @@ def test_profile_edges_and_direct_entry_redirection(tmp_path: Path) -> None:
           .cfi_def_cfa_offset 0
           .cfi_restore 29
           .cfi_restore 30
+          .inst 0xd50323bf
+          .cfi_negate_ra_state
           ret
           .cfi_endproc
         .size probe, .-probe
@@ -360,7 +373,8 @@ def test_profile_edges_and_direct_entry_redirection(tmp_path: Path) -> None:
     assert fragment(3) == 9
     with pack.redirect_entries([1]) as count:
         assert count == 1
-        assert native.call_direct() == pack.addresses[1] + 8
+        assert ctypes.c_uint32.from_address(original_pc - 12).value == 0xD503233F
+        assert native.call_direct() == pack.addresses[1] + 12
     assert native.call_direct() == original_pc
 
 

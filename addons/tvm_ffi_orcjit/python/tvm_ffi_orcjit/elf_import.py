@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING
 from tvm_ffi.libinfo import find_dlpack_include_path, find_include_path
 
 from ._elf_memory import BranchIslands, ExecutableMemory, branch_word
-from ._elf_redirect import find_slots, redirect_code, redirect_slots
+from ._elf_redirect import entry_offset, find_slots, redirect_code, redirect_slots
 from ._elf_unwind import RegisteredFrames, _Frame, read_frames, register_frames
 from .session import ExecutionSession
 
@@ -128,9 +128,12 @@ class PackedFunctions:
         try:
             patches = []
             for index in indices:
-                origin = self._originals[index]
-                target = islands.target(origin, self.addresses[index])
-                patches.append((origin, self._code[index][:4], branch_word(origin, target)))
+                offset = entry_offset(self._code[index])
+                origin = self._originals[index] + offset
+                target = islands.target(origin, self.addresses[index] + offset)
+                patches.append(
+                    (origin, self._code[index][offset : offset + 4], branch_word(origin, target))
+                )
             islands.seal()
             with redirect_code(patches) as patched:
                 yield patched
