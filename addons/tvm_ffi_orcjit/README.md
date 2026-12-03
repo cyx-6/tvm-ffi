@@ -179,7 +179,8 @@ Use `native_calls=True` to route direct AArch64 calls back to their original
 executable segment through local veneers and preserve ordinary indirect calls.
 Use `unwind=True` to register supported
 ELF unwind frames at the relocated addresses. The draft accepts ordinary
-`zR`, `zPR`, and `zPLR` frame encodings and C++ landing pads within the copied body.
+`zR`, `zPR`, and `zPLR` frame encodings. Implicit landing pads stay within the
+copied body. Explicit landing-pad bases may continue in original executable text.
 
 `with pack.redirect_plt("/absolute/path/caller.so", index=0):` redirects resolved
 PLT/GOT slots in that caller to the copy for the duration of the scope. Activate

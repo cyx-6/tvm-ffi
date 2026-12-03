@@ -29,6 +29,7 @@ from pathlib import Path
 
 import pytest
 from tvm_ffi_orcjit._elf_memory import BranchIslands, ExecutableMemory, branch_word
+from tvm_ffi_orcjit._elf_unwind import _pointer, _verify_lsda
 from tvm_ffi_orcjit.elf_import import SharedFunction, _Body, _pack, load_shared_functions
 
 _RET = 0xD65F03C0
@@ -80,6 +81,21 @@ def test_pack_records_native_conditional_and_fallthrough() -> None:
     image = _pack([head], edge_fixups=edges)
     assert struct.unpack_from("<I", image, 0) == (0xB4000080,)
     assert edges == [(16, 0x1100), (8, 0x1008)]
+
+
+def test_decode_bolt_unwind_pointer() -> None:
+    """Decode signed 64-bit PC-relative unwind pointers without truncation."""
+    data = bytes(4) + struct.pack("<q", -(1 << 33))
+    assert _pointer(data, 4, 0x1C, 1 << 34, ()) == ((1 << 33) + 4, 12)
+
+
+def test_explicit_landing_pad_keeps_native_target() -> None:
+    """Validate a landing pad in original text beyond the copied function's end."""
+    lsda = b"\x00" + struct.pack("<Q", 0x5000) + bytes([0xFF, 3, 13])
+    lsda += struct.pack("<IIIB", 0, 4, 24, 0)
+    table = ctypes.create_string_buffer(lsda)
+    start = ctypes.addressof(table)
+    _verify_lsda(start, 8, ((start, start + len(lsda)),), ((0x5000, 0x5100),))
 
 
 def _link_dso(path: Path, source: str) -> None:
@@ -353,9 +369,8 @@ def test_profile_edges_and_direct_entry_redirection(tmp_path: Path) -> None:
 )
 def test_far_branches_preserve_registers() -> None:
     """Execute a branch chain across a distance larger than the AArch64 B range."""
-    anchor = ctypes.cast(ctypes.CDLL(None).malloc, ctypes.c_void_p).value
-    target = ExecutableMemory(4096, anchor - (1 << 29), anchor - (1 << 28), anchor)
-    origin = ExecutableMemory(4096, anchor - (1 << 30), anchor - (1 << 29) - (1 << 28), anchor)
+    origin = ExecutableMemory(4096, 1 << 30, 3 << 29, 1 << 30)
+    target = ExecutableMemory(4096, 2 << 30, 5 << 29, 2 << 30)
     islands = BranchIslands()
     try:
         head = islands.target(origin.address, target.address)

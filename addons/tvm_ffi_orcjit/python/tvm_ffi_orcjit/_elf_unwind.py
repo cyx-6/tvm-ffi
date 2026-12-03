@@ -63,42 +63,58 @@ def _pointer(
     if encoding == 0:
         value = struct.unpack_from("<Q", data, offset)[0]
         return value, offset + 8
-    if encoding not in (0x1B, 0x9B):  # pcrel sdata4, with or without indirection
+    form = encoding & 0x7F
+    if form not in (0x1B, 0x1C):  # PC-relative signed data4/data8.
         raise ValueError(f"Unsupported ELF unwind pointer encoding {encoding:#x}")
-    delta = struct.unpack_from("<i", data, offset)[0]
+    fmt = "<i" if form == 0x1B else "<q"
+    size = struct.calcsize(fmt)
+    delta = struct.unpack_from(fmt, data, offset)[0]
     if not delta:
-        return 0, offset + 4
+        return 0, offset + size
     pointer = base + offset + delta
-    if encoding == 0x9B:
+    if encoding & 0x80:
         pointer = struct.unpack("<Q", _memory(pointer, 8, segments))[0]
-    return pointer, offset + 4
+    return pointer, offset + size
 
 
-def _verify_lsda(pointer: int, size: int, segments: _Segments) -> None:
+def _call_site_value(data: bytes, cursor: int, encoding: int) -> tuple[int, int]:
+    if encoding == 1:
+        return _uleb(data, cursor)
+    formats = {2: "<H", 3: "<I", 4: "<Q", 0x0A: "<h", 0x0B: "<i", 0x0C: "<q"}
+    if encoding not in formats:
+        raise ValueError(f"Unsupported LSDA call-site encoding {encoding:#x}")
+    fmt = formats[encoding]
+    return struct.unpack_from(fmt, data, cursor)[0], cursor + struct.calcsize(fmt)
+
+
+def _verify_lsda(pointer: int, size: int, segments: _Segments, executable: _Segments) -> None:
     data = _memory(pointer, 65536, segments)
+    landing_base = None
+    offset = 1
     if data[0] != 0xFF:
-        raise ValueError("A copied C++ frame requires an implicit LSDA landing-pad base")
-    offset = 2
-    if data[1] != 0xFF:
+        landing_base, offset = _pointer(data, offset, data[0], pointer, segments)
+    type_encoding = data[offset]
+    offset += 1
+    if type_encoding != 0xFF:
         _, offset = _uleb(data, offset)  # Type table stays at its original address.
     encoding = data[offset]
     length, cursor = _uleb(data, offset + 1)
     end = cursor + length
     while cursor < end:
-        values = []
-        for _ in range(3):
-            if encoding == 1:
-                value, cursor = _uleb(data, cursor)
-            elif encoding == 3:
-                value = struct.unpack_from("<I", data, cursor)[0]
-                cursor += 4
-            else:
-                raise ValueError(f"Unsupported LSDA call-site encoding {encoding:#x}")
-            values.append(value)
-        start, length, landing = values
+        start, cursor = _call_site_value(data, cursor, encoding)
+        length, cursor = _call_site_value(data, cursor, encoding)
+        landing, cursor = _call_site_value(data, cursor, encoding)
         _, cursor = _uleb(data, cursor)
-        if start + length > size or landing >= size:
+        if not 0 <= start <= start + length <= size:
             raise ValueError("LSDA refers to an exception range outside the copied function")
+        if landing_base is None and not 0 <= landing < size:
+            raise ValueError("Implicit LSDA landing pad is outside the copied function")
+        if (
+            landing_base is not None
+            and landing
+            and not any(lo <= landing_base + landing < hi for lo, hi in executable)
+        ):
+            raise ValueError("Explicit LSDA landing pad is outside original executable mappings")
     if cursor != end:
         raise ValueError("Malformed LSDA call-site table")
 
@@ -135,7 +151,13 @@ def _cie(data: bytes, offset: int, base: int, segments: _Segments) -> tuple[byte
 
 
 def _read_frame(
-    data: bytes, offset: int, native_base: int, segments: _Segments, size: int, address: int
+    data: bytes,
+    offset: int,
+    native_base: int,
+    segments: _Segments,
+    size: int,
+    address: int,
+    executable: _Segments = (),
 ) -> _Frame:
     length, delta = struct.unpack_from("<II", data, offset)
     end = offset + 4 + length
@@ -151,7 +173,7 @@ def _read_frame(
     if lsda_encoding is not None:
         lsda, _ = _pointer(data, cursor, lsda_encoding, native_base, segments)
         if lsda:
-            _verify_lsda(lsda, size, segments)
+            _verify_lsda(lsda, size, segments, executable)
     return _Frame(cie, data[cursor + aug_len : end], extent, lsda)
 
 
@@ -180,6 +202,11 @@ def read_frames(
         for seg in elf.iter_segments()
         if seg["p_type"] == "PT_LOAD" and seg["p_flags"] & 4
     )
+    executable = tuple(
+        (bias + seg["p_vaddr"], bias + seg["p_vaddr"] + seg["p_memsz"])
+        for seg in elf.iter_segments()
+        if seg["p_type"] == "PT_LOAD" and seg["p_flags"] & 1
+    )
     frames = {}
     for address, size in selections:
         key = address - header_base
@@ -189,7 +216,9 @@ def read_frames(
         offset = entries[2 * row + 1] + header_base - frame_base
         if not 0 <= offset < len(eh):
             raise ValueError("ELF FDE offset is outside .eh_frame")
-        frames[address, size] = _read_frame(eh, offset, native_base, readable, size, bias + address)
+        frames[address, size] = _read_frame(
+            eh, offset, native_base, readable, size, bias + address, executable
+        )
     return frames
 
 
