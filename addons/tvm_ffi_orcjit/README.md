@@ -175,10 +175,18 @@ Direct branches within the selection go to the copies. Address materialization
 continues to use the original DSO's mapped data and GOT. The return value owns
 the JIT module and DSO handles. Keep it alive while using any copied address.
 
-Use this draft for vetted, non-unwinding functions from little-endian DSOs
-with a symbol table. The importer rejects branches outside the selected set,
-indirect branches, and literal pools. Unwind metadata and automatic redirection
-of calls from the original process are outside the draft's supported subset.
+Use `native_calls=True` to route direct AArch64 calls back to their original
+executable segment through local veneers. Use `unwind=True` to register supported
+ELF unwind frames at the relocated addresses. The draft accepts ordinary
+`zR` and `zPLR` frame encodings and C++ landing pads within the copied body.
+
+`with pack.redirect_plt("/absolute/path/caller.so", index=0):` redirects resolved
+PLT/GOT slots in that caller to the copy for the duration of the scope. Activate
+and restore the slots while calls are quiescent. Calls bound directly in the
+caller's text retain their original destination.
+
+The draft requires little-endian DSOs with a symbol table and rejects
+out-of-pack jumps, indirect control flow, and inline literal pools.
 
 ### Isolated Sessions
 

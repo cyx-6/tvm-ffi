@@ -27,16 +27,19 @@ import struct
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from tvm_ffi.libinfo import find_dlpack_include_path, find_include_path
 
+from ._elf_redirect import find_slots, redirect_slots
+from ._elf_unwind import RegisteredFrames, _Frame, read_frames, register_frames
 from .session import ExecutionSession
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterator, Sequence
 
     from elftools.elf.sections import SymbolTableSection
     from tvm_ffi import Module
@@ -52,27 +55,61 @@ _REGION = 2 * 1024 * 1024
 
 @dataclass(frozen=True)
 class SharedFunction:
-    """A defined ELF function, optionally pinned to the profile's GNU build ID."""
+    """A named ELF function or a profile extent pinned to a GNU build ID.
+
+    An extent uses the linked ELF virtual address, in bytes, before applying
+    load bias. It requires a matching FDE to establish its exact bounds.
+    """
 
     library: str | Path
     symbol: str
     build_id: str | None = None
+    vaddr: int | None = None
+    size: int | None = None
 
 
 class PackedFunctions:
     """Own the executable copies and the handles for their original DSOs."""
 
     def __init__(
-        self, module: Module, libraries: tuple[ctypes.CDLL, ...], addresses: tuple[int, ...]
+        self,
+        module: Module,
+        libraries: tuple[ctypes.CDLL, ...],
+        addresses: tuple[int, ...],
+        originals: tuple[int, ...],
+        symbols: tuple[str, ...],
+        frames: RegisteredFrames | None,
     ) -> None:
         self._module = module
         self._libraries = libraries
+        self._originals = originals
+        self._symbols = symbols
+        self._frames = frames
         self.addresses = addresses
+
+    def __del__(self) -> None:
+        if self._frames is not None:
+            self._frames.close()
 
     @property
     def region_base(self) -> int:
         """Return the start of the aligned 2 MiB region containing all copies."""
         return self.addresses[0] & -_REGION
+
+    @contextmanager
+    def redirect_plt(self, caller: str | Path, index: int) -> Iterator[int]:
+        """Route a caller's dynamic slots to one copy until the scope exits.
+
+        Enter and exit while the slots are quiescent. Wait for calls through the
+        copy to finish before exiting. ELF calls bound directly in text keep
+        their original destination.
+        """
+        path = Path(caller).resolve(strict=True)
+        dso = ctypes.CDLL(str(path), mode=os.RTLD_LOCAL | os.RTLD_NOW)
+        with path.open("rb") as stream:
+            slots = find_slots(ELFFile(stream), _load_bias(dso, path), self._symbols[index])
+        with redirect_slots(slots, self._originals[index], self.addresses[index]) as patched:
+            yield patched
 
 
 class _LinkMap(ctypes.Structure):
@@ -87,6 +124,8 @@ class _Body:
     code: bytes
     offset: int = 0
     literal_offset: int = 0
+    executable: tuple[tuple[int, int], ...] = ()
+    frame: _Frame | None = None
 
 
 def _load_bias(dso: ctypes.CDLL, path: Path) -> int:
@@ -105,23 +144,55 @@ def _load_bias(dso: ctypes.CDLL, path: Path) -> int:
 
 def _index_symbols(
     symbols: SymbolTableSection, names: set[str]
-) -> tuple[dict[str, set[tuple[int, int, int]]], dict[int, list[int]]]:
+) -> tuple[dict[str, set[tuple[int, int, int]]], dict[int, list[tuple[int, str]]]]:
     functions: dict[str, set[tuple[int, int, int]]] = {}
-    mapped_data: dict[int, list[int]] = {}
+    mapping_symbols: dict[int, list[tuple[int, str]]] = {}
     for symbol in symbols.iter_symbols():
         section = symbol["st_shndx"]
         if not isinstance(section, int) or section == 0:
             continue
         address = symbol["st_value"]
-        if symbol.name.split(".", 1)[0] == "$d":
-            mapped_data.setdefault(section, []).append(address)
+        mapping = symbol.name.split(".", 1)[0]
+        if mapping in {"$d", "$x"}:
+            mapping_symbols.setdefault(section, []).append((address, mapping))
         if symbol.name in names and symbol["st_info"]["type"] == "STT_FUNC":
             functions.setdefault(symbol.name, set()).add((section, address, symbol["st_size"]))
-    return functions, mapped_data
+    for mappings in mapping_symbols.values():
+        mappings.sort()
+    return functions, mapping_symbols
+
+
+def _extent(
+    elf: ELFFile, spec: SharedFunction, matches: set[tuple[int, int, int]], unwind: bool
+) -> tuple[int, int, int]:
+    if spec.vaddr is None and spec.size is None:
+        if len(matches) != 1:
+            raise ValueError(f"Expected one defined STT_FUNC named {spec.symbol!r}")
+        return next(iter(matches))
+    if spec.vaddr is None or spec.size is None or spec.size <= 0 or not spec.build_id or not unwind:
+        raise ValueError(
+            "Profile extents require a virtual address, size, GNU build ID, and unwind=True"
+        )
+    for index, section in enumerate(elf.iter_sections()):
+        base = section["sh_addr"]
+        if (
+            section["sh_flags"] & 4
+            and base <= spec.vaddr < spec.vaddr + spec.size <= base + section["sh_size"]
+        ):
+            return index, spec.vaddr, spec.size
+    raise ValueError(f"Profile extent for {spec.symbol} is outside executable ELF sections")
+
+
+def _has_embedded_data(mappings: list[tuple[int, str]], address: int, size: int) -> bool:
+    index = bisect.bisect_right(mappings, address, key=lambda entry: entry[0])
+    if index and mappings[index - 1][1] == "$d":
+        return True
+    end = bisect.bisect_left(mappings, address + size, key=lambda entry: entry[0])
+    return any(mapping == "$d" for _, mapping in mappings[index:end])
 
 
 def _extract(
-    path: Path, specs: list[tuple[int, SharedFunction]]
+    path: Path, specs: list[tuple[int, SharedFunction]], unwind: bool = False
 ) -> tuple[ctypes.CDLL, dict[int, _Body]]:
     if ELFFile is None:
         raise ImportError(
@@ -149,7 +220,7 @@ def _extract(
             ),
             None,
         )
-        functions, mapped_data = _index_symbols(symbols, {spec.symbol for _, spec in specs})
+        functions, mappings = _index_symbols(symbols, {spec.symbol for _, spec in specs})
         segments = [
             segment
             for segment in elf.iter_segments()
@@ -159,13 +230,10 @@ def _extract(
         for index, spec in specs:
             if spec.build_id is not None and spec.build_id.lower() != build_id:
                 raise ValueError(f"GNU build ID mismatch for {path}")
-            matches = functions.get(spec.symbol, ())
-            if len(matches) != 1:
-                raise ValueError(f"Expected one defined STT_FUNC named {spec.symbol!r} in {path}")
-            section, address, size = next(iter(matches))
+            section, address, size = _extent(elf, spec, functions.get(spec.symbol, set()), unwind)
             if not size or address % 4 or size % 4:
                 raise ValueError(f"Invalid AArch64 extent for {spec.symbol}")
-            if any(address <= data < address + size for data in mapped_data.get(section, ())):
+            if _has_embedded_data(mappings.get(section, []), address, size):
                 raise ValueError(f"Embedded data in {spec.symbol} is unsupported")
             segment = next(
                 (
@@ -187,12 +255,22 @@ def _extract(
 
         dso = ctypes.CDLL(str(path), mode=os.RTLD_LOCAL | os.RTLD_NOW)
         bias = _load_bias(dso, path)
+        executable = tuple(
+            (bias + seg["p_vaddr"], bias + seg["p_vaddr"] + seg["p_filesz"]) for seg in segments
+        )
+        frames = (
+            read_frames(elf, bias, {(address, len(code)) for _, address, code in contents.values()})
+            if unwind
+            else {}
+        )
         bodies = {}
         for index, (symbol, address, code) in contents.items():
             loaded = bias + address
             if ctypes.string_at(loaded, len(code)) != code:
                 raise ValueError(f"Loaded bytes differ from the file for {symbol}")
-            bodies[index] = _Body(symbol, loaded, code)
+            bodies[index] = _Body(
+                symbol, loaded, code, executable=executable, frame=frames.get((address, len(code)))
+            )
     return dso, bodies
 
 
@@ -226,7 +304,7 @@ def _align(value: int, alignment: int) -> int:
     return (value + alignment - 1) & -alignment
 
 
-def _reserve_offsets(bodies: list[_Body]) -> int:
+def _reserve_offsets(bodies: list[_Body], native_calls: bool) -> int:
     end = 0
     for body in bodies:
         body.offset = _align(end, 16)
@@ -235,6 +313,10 @@ def _reserve_offsets(bodies: list[_Body]) -> int:
             _address_instruction(word) for (word,) in struct.iter_unpack("<I", body.code)
         )
         end = body.literal_offset + 8 * literals
+        if native_calls:
+            end += 16 * sum(
+                word & 0xFC000000 == 0x94000000 for (word,) in struct.iter_unpack("<I", body.code)
+            )
     if end > _REGION:
         raise ValueError(
             f"Function bytes and fixups require {end} bytes, exceeding one 2 MiB region"
@@ -242,8 +324,29 @@ def _reserve_offsets(bodies: list[_Body]) -> int:
     return end
 
 
-def _pack(bodies: list[_Body]) -> bytes:
-    image = bytearray(_reserve_offsets(bodies))
+def _branch_destination(
+    body: _Body, native: list[_Body], starts: list[int], target: int, word: int, pc: int
+) -> int | None:
+    index = bisect.bisect_right(starts, target) - 1
+    if index < 0 or target >= starts[index] + len(native[index].code):
+        return None
+    target_body = native[index]
+    if target != target_body.address and (
+        word & 0xFC000000 == 0x94000000 or target_body is not body
+    ):
+        raise ValueError(
+            f"{body.symbol}+{pc - body.address:#x} branches into another entry's interior"
+        )
+    return target_body.offset + target - target_body.address
+
+
+def _write_call_veneer(image: bytearray, offset: int, target: int) -> None:
+    # BL has already set LR. Use only the ABI intra-procedure scratch register IP0.
+    struct.pack_into("<IIQ", image, offset, 0x58000050, 0xD61F0200, target)
+
+
+def _pack(bodies: list[_Body], native_calls: bool = False) -> bytes:
+    image = bytearray(_reserve_offsets(bodies, native_calls))
     native = sorted(bodies, key=lambda body: body.address)
     starts = [body.address for body in native]
     if any(
@@ -252,6 +355,9 @@ def _pack(bodies: list[_Body]) -> bytes:
         raise ValueError("Selected function ranges overlap")
     for body in bodies:
         literals = body.literal_offset
+        veneers = literals + 8 * sum(
+            _address_instruction(word) for (word,) in struct.iter_unpack("<I", body.code)
+        )
         for index, (word,) in enumerate(struct.iter_unpack("<I", body.code)):
             pc = body.address + index * 4
             new_pc = body.offset + index * 4
@@ -270,19 +376,19 @@ def _pack(bodies: list[_Body]) -> bytes:
             elif encoding := _branch_encoding(word):
                 bits, shift = encoding
                 target = pc + 4 * _signed((word >> shift) & ((1 << bits) - 1), bits)
-                target_index = bisect.bisect_right(starts, target) - 1
-                if target_index < 0 or target >= starts[target_index] + len(
-                    native[target_index].code
-                ):
-                    raise ValueError(
-                        f"{body.symbol}+{pc - body.address:#x} branches outside the pack"
-                    )
-                target_body = native[target_index]
-                if target != target_body.address and (
-                    word & 0xFC000000 == 0x94000000 or target_body is not body
-                ):
-                    raise ValueError(f"{body.symbol} branches into another entry's interior")
-                destination = target_body.offset + target - target_body.address
+                destination = _branch_destination(body, native, starts, target, word, pc)
+                if destination is None:
+                    if not (
+                        native_calls
+                        and word & 0xFC000000 == 0x94000000
+                        and any(lo <= target < hi for lo, hi in body.executable)
+                    ):
+                        raise ValueError(
+                            f"{body.symbol}+{pc - body.address:#x} branches outside the pack"
+                        )
+                    destination = veneers
+                    _write_call_veneer(image, destination, target)
+                    veneers += 16
                 fixed = _relative(word, destination - new_pc, bits, shift)
             elif word & 0x3B000000 == 0x18000000:
                 raise ValueError(f"Original literal load in {body.symbol} is unsupported")
@@ -350,15 +456,18 @@ def _build(image: bytes, bodies: list[_Body], compiler: list[str], work: Path) -
 
 
 def load_shared_functions(
-    functions: Sequence[SharedFunction], *, cxx: str | None = None
+    functions: Sequence[SharedFunction],
+    *,
+    cxx: str | None = None,
+    native_calls: bool = False,
+    unwind: bool = False,
 ) -> PackedFunctions:
-    """Load a vetted, closed set of non-unwinding AArch64 functions from linked DSOs.
+    """Load a vetted set of AArch64 functions from linked DSOs.
 
-    Function names can come from an object symbol list or a profile. Branches to
-    unselected code, indirect control flow, and inline literal pools are rejected.
-    The draft does not move unwind metadata or redirect original callers. Use
-    the returned addresses only with the correct native ABI, and retain the
-    returned object for as long as any caller can use its addresses.
+    Set native_calls=True for direct BL instructions targeting the original DSO
+    and unwind=True for standard ELF FDEs. Indirect control flow, out-of-pack
+    jumps, and inline literal pools are rejected. Use the correct native ABI
+    and retain the returned object while any caller can use the copy.
     """
     if sys.platform != "linux" or platform.machine() != "aarch64":
         raise NotImplementedError("Linked ELF import currently requires Linux AArch64")
@@ -374,11 +483,11 @@ def load_shared_functions(
     for index, spec in enumerate(functions):
         selected.setdefault(Path(spec.library).resolve(strict=True), []).append((index, spec))
     for path, specs in selected.items():
-        dso, bodies = _extract(path, specs)
+        dso, bodies = _extract(path, specs, unwind)
         libraries.append(dso)
         by_index.update(bodies)
     ordered = [by_index[index] for index in range(len(functions))]
-    image = _pack(ordered)
+    image = _pack(ordered, native_calls)
     session = ExecutionSession(slab_size=8 * 1024 * 1024)
     with tempfile.TemporaryDirectory(prefix="tvm-ffi-elf-pack-") as directory:
         objects = _build(image, ordered, command, Path(directory))
@@ -389,4 +498,16 @@ def load_shared_functions(
         addr != base + body.offset for addr, body in zip(addresses, ordered)
     ):
         raise RuntimeError("ORCJIT did not place the function pack in one aligned 2 MiB region")
-    return PackedFunctions(module, tuple(libraries), addresses)
+    frame_registration = register_frames(
+        tuple(
+            (addr, body.frame) for addr, body in zip(addresses, ordered) if body.frame is not None
+        )
+    )
+    return PackedFunctions(
+        module,
+        tuple(libraries),
+        addresses,
+        tuple(body.address for body in ordered),
+        tuple(body.symbol for body in ordered),
+        frame_registration,
+    )
