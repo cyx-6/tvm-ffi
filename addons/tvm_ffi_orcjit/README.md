@@ -176,7 +176,8 @@ continues to use the original DSO's mapped data and GOT. The return value owns
 the JIT module and DSO handles. Keep it alive while using any copied address.
 
 Use `native_calls=True` to route direct AArch64 calls back to their original
-executable segment through local veneers. Use `unwind=True` to register supported
+executable segment through local veneers and preserve ordinary indirect calls.
+Use `unwind=True` to register supported
 ELF unwind frames at the relocated addresses. The draft accepts ordinary
 `zR` and `zPLR` frame encodings and C++ landing pads within the copied body.
 
@@ -185,8 +186,9 @@ PLT/GOT slots in that caller to the copy for the duration of the scope. Activate
 and restore the slots while calls are quiescent. Calls bound directly in the
 caller's text retain their original destination.
 
-The draft requires little-endian DSOs with a symbol table and rejects
-out-of-pack jumps, indirect control flow, and inline literal pools.
+Stripped DSOs can be selected by a GNU build ID and exact ELF function extent
+(`vaddr` and `size`) with `unwind=True`. The draft rejects out-of-pack jumps,
+indirect jumps, and inline literal pools.
 
 ### Isolated Sessions
 

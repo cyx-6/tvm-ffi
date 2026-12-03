@@ -61,6 +61,15 @@ def test_pack_retargets_native_call_through_veneer() -> None:
     assert struct.unpack("<IIIIQ", result) == (0x94000002, _RET, 0x58000050, 0xD61F0200, 0x1100)
 
 
+def test_pack_relinks_split_extent_and_preserves_indirect_call() -> None:
+    """Keep a split fragment offset and leave an explicit native BLR intact."""
+    head = _Body("head", 0x1000, struct.pack("<I", 0x14000041))  # B 0x1104
+    tail = _Body("cold", 0x1100, struct.pack("<II", 0xD63F0000, _RET))  # BLR x0
+    image = _pack([head, tail], native_calls=True)
+    assert struct.unpack_from("<I", image) == (0x14000005,)
+    assert struct.unpack_from("<II", image, tail.offset) == (0xD63F0000, _RET)
+
+
 def _link_dso(path: Path, source: str) -> None:
     asm = path.with_suffix(".S")
     asm.write_text(source)
@@ -231,12 +240,21 @@ def test_native_calls_unwind_and_redirect_plt(tmp_path: Path) -> None:
     assert caller.invoke() == 73
     with dso_path.open("rb") as stream:
         elf = elftools.ELFFile(stream)
-        symbol = elf.get_section_by_name(".symtab").get_symbol_by_name("bridge")[0]
+        symtab = elf.get_section_by_name(".symtab")
         build_id = next(elf.get_section_by_name(".note.gnu.build-id").iter_notes())["n_desc"]
-        bridge = SharedFunction(dso_path, "bridge", build_id, symbol["st_value"], symbol["st_size"])
-    pack = load_shared_functions(
-        [bridge, SharedFunction(dso_path, "local_catch")], native_calls=True, unwind=True
-    )
+        selection = []
+        for name in ("bridge", "local_catch"):
+            symbol = symtab.get_symbol_by_name(name)[0]
+            selection.append(
+                SharedFunction(dso_path, name, build_id, symbol["st_value"], symbol["st_size"])
+            )
+    stripped = tmp_path / "libthrow-stripped.so"
+    subprocess.run(["strip", "--strip-all", "-o", str(stripped), str(dso_path)], check=True)
+    with stripped.open("rb") as stream:
+        assert elftools.ELFFile(stream).get_section_by_name(".symtab") is None
+    cold = selection[1]
+    load_stripped = SharedFunction(stripped, cold.symbol, cold.build_id, cold.vaddr, cold.size)
+    pack = load_shared_functions([selection[0], load_stripped], native_calls=True, unwind=True)
     assert ctypes.CFUNCTYPE(ctypes.c_int)(pack.addresses[1])() == 75
     assert native != pack.addresses[0]
     with pack.redirect_plt(caller_path, 0) as slots:

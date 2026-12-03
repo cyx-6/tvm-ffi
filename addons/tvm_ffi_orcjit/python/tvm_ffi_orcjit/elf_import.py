@@ -208,8 +208,10 @@ def _extract(
         ):
             raise ValueError(f"Expected a little-endian AArch64 ELF shared library: {path}")
         symbols = elf.get_section_by_name(".symtab")
-        if symbols is None:
-            raise ValueError(f"The draft importer requires .symtab in {path}")
+        if symbols is None and any(spec.vaddr is None for _, spec in specs):
+            raise ValueError(
+                f"Named import requires .symtab in {path}. Supply verified profile extents."
+            )
         build_id = next(
             (
                 note["n_desc"]
@@ -220,7 +222,9 @@ def _extract(
             ),
             None,
         )
-        functions, mappings = _index_symbols(symbols, {spec.symbol for _, spec in specs})
+        functions, mappings = (
+            _index_symbols(symbols, {spec.symbol for _, spec in specs}) if symbols else ({}, {})
+        )
         segments = [
             segment
             for segment in elf.iter_segments()
@@ -331,18 +335,21 @@ def _branch_destination(
     if index < 0 or target >= starts[index] + len(native[index].code):
         return None
     target_body = native[index]
-    if target != target_body.address and (
-        word & 0xFC000000 == 0x94000000 or target_body is not body
-    ):
-        raise ValueError(
-            f"{body.symbol}+{pc - body.address:#x} branches into another entry's interior"
-        )
+    if target != target_body.address and word & 0xFC000000 == 0x94000000:
+        raise ValueError(f"{body.symbol}+{pc - body.address:#x} calls a copied extent's interior")
     return target_body.offset + target - target_body.address
 
 
 def _write_call_veneer(image: bytearray, offset: int, target: int) -> None:
     # BL has already set LR. Use only the ABI intra-procedure scratch register IP0.
     struct.pack_into("<IIQ", image, offset, 0x58000050, 0xD61F0200, target)
+
+
+def _unsupported_indirect(word: int, native_calls: bool) -> bool:
+    if word & 0xFE000000 != 0xD6000000 or word == 0xD65F03C0:
+        return False
+    # BLR already has a process address through the original data or GOT.
+    return not (native_calls and word & 0xFFFFFC1F == 0xD63F0000)
 
 
 def _pack(bodies: list[_Body], native_calls: bool = False) -> bytes:
@@ -392,7 +399,7 @@ def _pack(bodies: list[_Body], native_calls: bool = False) -> bytes:
                 fixed = _relative(word, destination - new_pc, bits, shift)
             elif word & 0x3B000000 == 0x18000000:
                 raise ValueError(f"Original literal load in {body.symbol} is unsupported")
-            elif word & 0xFE000000 == 0xD6000000 and word != 0xD65F03C0:
+            elif _unsupported_indirect(word, native_calls):
                 raise ValueError(
                     f"Indirect branch or nonstandard return in {body.symbol} is unsupported"
                 )
@@ -465,9 +472,10 @@ def load_shared_functions(
     """Load a vetted set of AArch64 functions from linked DSOs.
 
     Set native_calls=True for direct BL instructions targeting the original DSO
-    and unwind=True for standard ELF FDEs. Indirect control flow, out-of-pack
-    jumps, and inline literal pools are rejected. Use the correct native ABI
-    and retain the returned object while any caller can use the copy.
+    and ordinary indirect calls to native code. Set unwind=True for standard
+    ELF FDEs. Indirect jumps, out-of-pack jumps, and inline literal pools are
+    rejected. Use the correct native ABI and retain the returned object while
+    any caller can use the copy.
     """
     if sys.platform != "linux" or platform.machine() != "aarch64":
         raise NotImplementedError("Linked ELF import currently requires Linux AArch64")
