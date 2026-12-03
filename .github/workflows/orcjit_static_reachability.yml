@@ -1,0 +1,63 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+name: ORCJIT static reachability POC
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - codex/orcjit-static-reachability-poc
+    paths:
+      - addons/tvm_ffi_orcjit/**
+      - .github/workflows/orcjit_static_reachability.yml
+
+permissions:
+  contents: read
+
+jobs:
+  static-reachability:
+    name: ELF selection and native execution (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+      - uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39  # v8.2.0
+        with:
+          python-version: '3.12'
+      - name: Test both ELF architectures
+        run: >-
+          uv run --no-project --with pyelftools --with 'capstone>=5,<6' --with pytest
+          pytest -c /dev/null -v addons/tvm_ffi_orcjit/tests/test_elf_reachability.py
+      - name: Compare selection with linker GC and run native code
+        run: >-
+          uv run --no-project --with pyelftools --with 'capstone>=5,<6'
+          python addons/tvm_ffi_orcjit/examples/static-reachability/run.py
+          --output-dir /tmp/static-reachability
+      - name: Save selection, metrics and exact commands
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: static-reachability-${{ matrix.runner }}
+          path: /tmp/static-reachability/*.json
+          if-no-files-found: warn

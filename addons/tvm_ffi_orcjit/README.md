@@ -151,6 +151,17 @@ mod = session.load_module(
 result = mod.call_math(10, 20)
 ```
 
+### Experimental Static Function Selection
+
+The [static reachability POC](examples/static-reachability/README.md) derives
+candidate functions from explicit roots in AArch64 or x86-64 ELF `.o` files,
+following code and data relocations without a profile. It reports function
+counts/bytes, external references, and indirect branch sites. A runnable Linux
+example compares the selection with linker garbage collection and checks native
+execution. Install the `elf-analysis` extra for the standalone analyzer's
+dependencies. Linked `.so` analysis and conversion into an import plan are
+outside this POC's scope.
+
 ### Experimental Linked ELF Import
 
 On Linux AArch64, the `elf-import` extra can copy a selected set of functions
