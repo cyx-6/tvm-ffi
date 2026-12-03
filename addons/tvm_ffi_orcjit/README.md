@@ -151,6 +151,35 @@ mod = session.load_module(
 result = mod.call_math(10, 20)
 ```
 
+### Experimental Linked ELF Import
+
+On Linux AArch64, the `elf-import` extra can copy a selected set of functions
+from already-linked shared libraries. Pass named ELF function symbols in the
+desired layout order. A profile can supply the names and GNU build IDs.
+
+```python
+import ctypes
+
+from tvm_ffi_orcjit.elf_import import SharedFunction, load_shared_functions
+
+pack = load_shared_functions([
+    SharedFunction("/absolute/path/libfirst.so", "first"),
+    SharedFunction("/absolute/path/libsecond.so", "second"),
+])
+first = ctypes.CFUNCTYPE(ctypes.c_int64, ctypes.c_int64)(pack.addresses[0])
+assert first(5) == 9  # For a native int64_t first(int64_t) that adds four.
+```
+
+The importer checks that the copied range fits in one aligned 2 MiB region.
+Direct branches within the selection go to the copies. Address materialization
+continues to use the original DSO's mapped data and GOT. The return value owns
+the JIT module and DSO handles. Keep it alive while using any copied address.
+
+Use this draft for vetted, non-unwinding functions from little-endian DSOs
+with a symbol table. The importer rejects branches outside the selected set,
+indirect branches, and literal pools. Unwind metadata and automatic redirection
+of calls from the original process are outside the draft's supported subset.
+
 ### Isolated Sessions
 
 `default_session()` is shared across the process. For an isolated symbol

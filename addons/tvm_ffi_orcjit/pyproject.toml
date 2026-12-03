@@ -41,6 +41,9 @@ classifiers = [
 ]
 dependencies = ["apache-tvm-ffi>=0.1.14.post1"]
 
+[project.optional-dependencies]
+elf-import = ["pyelftools>=0.31"]
+
 [project.urls]
 Homepage = "https://github.com/apache/tvm-ffi"
 Repository = "https://github.com/apache/tvm-ffi"
